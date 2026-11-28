@@ -1,14 +1,11 @@
 #include "autons.hpp"
-#include "config.hpp"
+#include "rw-config.h"
+#include "rw/hardware.h"
 #include "lift.hpp"
 #include "clamp.hpp"
 #include <algorithm>
 #include <cmath>
 #include <vector>
-
-// get a path used for pure pursuit
-// this needs to be put outside a function
-ASSET(example_txt);
 
 // ---------------------------------------------------------------------------
 // Wrist (not on the robot right now)
@@ -60,12 +57,10 @@ else if (controller.get_digital_new_press(pros::E_CONTROLLER_DIGITAL_A)) {
 // Odom check
 // ---------------------------------------------------------------------------
 
-// LemLib moves (moveToPoint, turnToHeading...) silently do nothing if the
-// pose is NaN. That happens when a sensor odom reads gives an error value:
-// the IMU, or any drive motor (LemLib uses the drive motor encoders since
-// there's no vertical tracking wheel). chassis.tank() still works, so the
-// robot does the bump and then just sits there.
-// This finds the bad device and shows it on the controller + brain line 6.
+// RW keeps the last good reading when a sensor errors, so odom no longer goes
+// NaN, but a dead IMU or drive motor still freezes or skews the position and
+// every move after that goes to the wrong place.
+// This finds the bad device and shows it on the controller + brain row 6.
 static bool allFinite(const std::vector<double>& values) {
     for (double v : values) {
         if (!std::isfinite(v)) return false;
@@ -76,148 +71,152 @@ static bool allFinite(const std::vector<double>& values) {
 static bool odomOk() {
     const char* problem = nullptr;
 
-    if (!std::isfinite(imu.get_rotation())) {
+    if (!std::isfinite(inertial_sensor.get_rotation())) {
         problem = "IMU ERR port 4";
-    } else if (!allFinite(leftmotors.get_position_all())) {
+    } else if (!allFinite(left_chassis.get_position_all())) {
         problem = "L DRIVE MOTOR ERR";
-    } else if (!allFinite(rightmotors.get_position_all())) {
+    } else if (!allFinite(right_chassis.get_position_all())) {
         problem = "R DRIVE MOTOR ERR";
-    } else {
-        lemlib::Pose p = chassis.getPose();
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.theta)) {
-            problem = "ODOM NaN";
-        }
+    } else if (!std::isfinite(x_pos) || !std::isfinite(y_pos)) {
+        problem = "ODOM NaN";
     }
 
     if (problem == nullptr) return true;
-    controller.print(0, 0, "%s", problem);
-    pros::lcd::print(6, "%s", problem);
+    controller_1.print(0, 0, "%s", problem);
+    hw::screenRow(6, "%s", problem);
     return false;
 }
 
 // ---------------------------------------------------------------------------
-// Slow drive (no speed-up at the end)
+// Slow drive
 // ---------------------------------------------------------------------------
 
-// LemLib's moveToPoint raises maxSpeed to at least 60 once it's within 7.5"
-// of the target (its "settling" mode), so {.maxSpeed = 30} speeds up right as
-// it reaches the stack. This drives forward at a steady `speed` the whole way
-// instead, steering toward (x, y) using the odom heading.
+// Drives forward at a steady `volts` the whole way, steering toward (x, y)
+// with the odom heading, with no slowdown near the end. Written for LemLib,
+// whose moveToPoint sped up near the target; RW's moveToPoint with a low
+// max_output may make this unnecessary, but that hasn't been tried yet.
+// Registered as an RW motion so it waits for a running runAsync() motion and
+// cancelMotion() can stop it.
 // Blocks until it reaches the point, drives past it, or timeoutMs runs out.
 // Forwards only.
-static void slowDriveTo(float x, float y, int speed, int timeoutMs) {
-    constexpr float kTurnP = 1.0f;      // turn power per degree off course
-    constexpr float kStopIn = 0.5f;     // done when this close (inches)
-    constexpr float kNoSteerIn = 3.0f;  // stop steering this close: the angle to the point gets jumpy
+static void slowDriveTo(double x, double y, double volts, int timeoutMs) {
+    constexpr double kTurnVoltsPerDeg = 0.1;
+    constexpr double kStopIn = 0.5;     // done when this close (inches)
+    constexpr double kNoSteerIn = 3.0;  // stop steering this close: the angle to the point gets jumpy
 
-    chassis.waitUntilDone(); // finish any running turn first, tank() doesn't wait for it
+    beginMotion();
+    const double startDx = x - x_pos;
+    const double startDy = y - y_pos;
+    const double startTime = pros::millis();
 
-    const lemlib::Pose start = chassis.getPose();
-    const float startDx = x - start.x;
-    const float startDy = y - start.y;
-    const uint32_t deadline = pros::millis() + timeoutMs;
-
-    while (pros::millis() < deadline) {
-        lemlib::Pose p = chassis.getPose();
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.theta)) break; // odom broke
-
-        float dx = x - p.x;
-        float dy = y - p.y;
-        float dist = std::hypot(dx, dy);
+    while (motionActive(startTime, timeoutMs)) {
+        double dx = x - x_pos;
+        double dy = y - y_pos;
+        double dist = std::hypot(dx, dy);
         if (dist < kStopIn) break;
         if (dx * startDx + dy * startDy < 0) break; // drove past it
 
-        float turn = 0;
+        double turn = 0;
         if (dist > kNoSteerIn) {
-            // LemLib heading: degrees, 0 = +Y, clockwise is positive
-            float targetHeading = std::atan2(dx, dy) * 180.0f / (float)M_PI;
-            float error = std::remainder(targetHeading - p.theta, 360.0f); // -180..180
-            turn = std::clamp(error * kTurnP, -speed / 2.0f, speed / 2.0f);
+            // RW heading: degrees, 0 = +Y, clockwise is positive
+            double targetHeading = std::atan2(dx, dy) * 180.0 / M_PI;
+            double error = std::remainder(targetHeading - getInertialHeading(), 360.0); // -180..180
+            turn = std::clamp(error * kTurnVoltsPerDeg, -volts / 2, volts / 2);
         }
 
-        // true = skip the joystick drive curve so 30 really means 30
-        chassis.tank((int)(speed + turn), (int)(speed - turn), true);
+        driveChassis(volts + turn, volts - turn);
         pros::delay(10);
     }
-    chassis.tank(0, 0, true);
+    driveChassis(0, 0);
+    correct_angle = getInertialHeading();
+    endMotion();
 }
 
 // ---------------------------------------------------------------------------
 // Routines
 // ---------------------------------------------------------------------------
 
+// Speeds are volts out of 12. The LemLib version used 0-127:
+// 30 -> 2.8, 50 -> 4.7, 70 -> 6.6, 90 -> 8.5, 120 -> 11.3.
+//
+// LemLib moves ran in the background until the next move or waitUntilDone().
+// RW moves block, so the places that ran the lift or clamp during a move use
+// runAsync() + waitForMotion(). Always waitForMotion() before the next move:
+// RW cuts drive power at the start of a move before it waits for the old one.
 
-// mirror = false: the normal routine (slot 1).
+// mirror = false: the normal routine.
 // mirror = true:  the same routine on the other alliance goal's side of the
-//                 field (slot 2), flipped over the center line x = 72.
+//                 field, flipped over the center line x = 72.
 // Every hard-coded field x goes through X() and every heading through H(),
 // so tuning a number here tunes both sides. New moves: wrap them the same way.
 //   X(x) = 144 - x when mirrored     H(h) = -h when mirrored
 // y values don't change. turnToPoint/slowDriveTo just need X() on the x.
-void auton1(bool mirror) {
-    auto X = [mirror](float x) { return mirror ? 144.0f - x : x; };
-    auto H = [mirror](float h) { return mirror ? -h : h; };
+// These are file-level instead of lambdas because runAsync() only takes
+// lambdas that capture nothing.
+static bool mirrored = false;
+static double X(double x) { return mirrored ? 144.0 - x : x; }
+static double H(double h) { return mirrored ? -h : h; }
 
-    chassis.setPose(0, 0, 0);
+void auton1(bool mirror) {
+    mirrored = mirror;
+
+    setPose(0, 0, 0);
 
     clamp.move(127); //start intake
     pros::delay(500);
-    chassis.tank(0, 0);
+    driveChassis(0, 0);
     pros::delay(100);
-    chassis.tank(-120, -120);
+    driveChassis(-11.3, -11.3);
     pros::delay(500);
-    chassis.tank(0, 0);
-    chassis.tank(90, 90);
+    driveChassis(0, 0);
+    driveChassis(8.5, 8.5);
     pros::delay(500);
-    chassis.tank(0, 0);
+    driveChassis(0, 0);
     pros::delay(100);
-    chassis.tank(-120, -120);
+    driveChassis(-11.3, -11.3);
     pros::delay(500);
-    chassis.tank(0, 0);
+    driveChassis(0, 0);
 
-    chassis.turnToHeading(H(0), 1000);
+    // finishes before the sensors are read; LemLib was still turning when
+    // setPose ran and the new pose cut the turn short
+    turnToAngle(H(0), 1000);
     //----------------TOGGLE---------------
 
-    double start = 144 - right.get_distance() * 0.0393701 - 6; // convert mm to inches
-    double startY = backSensor.get_distance() * 0.0393701 + 3.4; // back sensor Y after the bump, mm to inches, +3 sensor-to-center
-    pros::lcd::print(6, "Start: %.2f, %.2f in", start, startY);
-    chassis.setPose(start, startY, 0); //start
+    double start = 144 - right_sensor.get_distance() * 0.0393701 - 6; // convert mm to inches
+    double startY = back_sensor.get_distance() * 0.0393701 + 3.4; // back sensor Y after the bump, mm to inches, +3 sensor-to-center
+    hw::screenRow(6, "Start: %.2f, %.2f in", start, startY);
+    setPose(start, startY, 0); //start
     pros::delay(30); // let odom update a couple times so a bad sensor shows up
-    odomOk();        // if this prints an error, the moves below won't run
+    odomOk();        // if this prints an error, the moves below go to the wrong place
 
-    chassis.moveToPoint(start, 25, 5000); // align w goal (start is measured, already the real x: no X())
+    moveToPoint(start, 25, 1, 5000); // align w goal (start is measured, already the real x: no X())
 
-
-    chassis.turnToHeading(H(90), 2000); //turn to alliance goal
-
+    runAsync([] { turnToAngle(H(90), 2000); }); //turn to alliance goal
     liftAutoHeight(19); //lift lift
+    waitForMotion();
 
+    moveToPoint(X(91), 25, 1, 2000, true, 4.7); //go into goal
 
-    chassis.moveToPoint(X(91), 25, 2000, {.maxSpeed = 50}); //go into goal
-
-    
-    chassis.waitUntilDone();
     liftAutoHeight(5);
-    pros::delay(100); 
-    chassis.turnToHeading(H(90), 1000);
+    pros::delay(100);
+    runAsync([] { turnToAngle(H(90), 1000); });
     clamp.move(-60); //outtake
     pros::delay(300); //wait
     clamp.move(-0);
+    waitForMotion();
 
     //-------------PRELOAD + TOGGLE-----------------
 
-    chassis.moveToPoint(X(72), 24, 2000, {.forwards = false}); //back out of goal
+    moveToPoint(X(72), 24, -1, 2000); //back out of goal
 
     // 1st stack: same 45 deg line from (72,24) through (89,41), but keep going
     // stack1ExtraIn inches past (89,41). Want it deeper -> raise it, too far -> lower it.
-    const float stack1ExtraIn = 3;
-    const float stack1X = X(89 + stack1ExtraIn * 0.7071f); // 0.7071 = cos(45) = sin(45)
-    const float stack1Y = 41 + stack1ExtraIn * 0.7071f;
+    const double stack1ExtraIn = 3;
+    const double stack1X = X(89 + stack1ExtraIn * 0.7071); // 0.7071 = cos(45) = sin(45)
+    const double stack1Y = 41 + stack1ExtraIn * 0.7071;
 
-    chassis.turnToPoint(stack1X, stack1Y, 1000);
-    
     clamp.move(-127);
-    chassis.waitUntilDone(); // finish the turn so the timing below starts when the drive starts
+    turnToPoint(stack1X, stack1Y, 1, 1000);
     // slowDriveTo blocks, so this runs alongside it in the background:
     // reverse for the first 0.5 s of the drive, stop, then intake at 130 mm
     pros::Task([] {
@@ -225,80 +224,69 @@ void auton1(bool mirror) {
         clamp.move(0);
         clampAtDistance(130);
     });
-    slowDriveTo(stack1X, stack1Y, 30, 10000); //go to 1st stack (45 deg from 72,24), steady 30 the whole way
+    slowDriveTo(stack1X, stack1Y, 2.8, 10000); //go to 1st stack (45 deg from 72,24), steady the whole way
     // timed intake (no sensor): this many ms after the drive starts.
     // late -> lower it, early -> raise it. try steps of 50.
     // from video: drive starts ~5.42s, stack hits the rollers ~6.37s (0.95s later).
     // minus ~0.2s so the clamp has reversed and is spinning in before it arrives.
-    chassis.waitUntilDone();
     clamp.move(127);
     pros::delay(2000);
 
-
-    chassis.turnToHeading(H(180), 1000);
+    runAsync([] { turnToAngle(H(180), 1000); });
     liftAutoHeight(34);
-    chassis.moveToPoint(X(96), 32, 3000, {.maxSpeed = 70}); //go to alliance goal
-    chassis.waitUntilDone();
+    waitForMotion();
+    moveToPoint(X(96), 32, 1, 3000, true, 6.6); //go to alliance goal
     liftAutoHeight(16);
     clamp.move(-120);
     pros::delay(2000);
-    chassis.moveToPoint(X(96), 42, 3000, {.forwards = false});
+    runAsync([] { moveToPoint(X(96), 42, -1, 3000); });
     liftAutoHeight(0);
+    waitForMotion();
 
-    chassis.turnToPoint(X(116), 32, 1000); //turn to second stack
-    // stack sensor: intake once the stack is 125 mm away (watches for 5 s)
+    // stack sensor: intake once the stack is close (watches for 3 s)
     // clampWhenClose(5000, 55); // speed-adjusted version
     clamp.move(-127);
-    chassis.waitUntilDone(); // finish the turn so the clamp starts watching when the drive starts
+    turnToPoint(X(116), 32, 1, 1000); //turn to second stack
     clampAtDistance(150);    // must come BEFORE slowDriveTo: it runs in the background, slowDriveTo blocks
-    slowDriveTo(X(116), 32, 30, 3000); //go into second stack, steady 30 the whole way
+    slowDriveTo(X(116), 32, 2.8, 3000); //go into second stack, steady the whole way
 
-    chassis.waitUntilDone();
     clamp.move(127);
     pros::delay(1000);
-    chassis.turnToHeading(H(-90), 1000);
+    runAsync([] { turnToAngle(H(-90), 1000); });
     liftAutoHeight(34);
-    chassis.moveToPoint(X(105), 25, 3000, {.maxSpeed = 70}); //go to alliance goal
-    chassis.waitUntilDone();
+    waitForMotion();
+    moveToPoint(X(105), 25, 1, 3000, true, 6.6); //go to alliance goal
     liftAutoHeight(0);
     clamp.move(-127);
 
     pros::delay(1000);
 
-    chassis.moveToPoint(X(131), chassis.getPose().y, 3000);
-    chassis.turnToHeading(H(180), 1000);
-    chassis.moveToPoint(X(131), 10, 3000);
-    
-
-
-    
+    moveToPoint(X(131), y_pos, 1, 3000);
+    turnToAngle(H(180), 1000);
+    moveToPoint(X(131), 10, 1, 3000);
 }
 
+// Mechanical port of the LemLib version, not tested
 void auton2() {
-
-    chassis.cancelAllMotions();
+    cancelMotion();
 
     // wrist.set_brake_mode(pros::E_MOTOR_BRAKE_HOLD);
     liftmotors.tare_position_all();
     // wrist.tare_position();
 
-    // chassis.moveToPoint(0, 0, 1000, {.forwards = false});
-
-    chassis.moveToPoint(0.02, 3.38, 1000);
-    chassis.setPose(0,0,0,1000);
+    runAsync([] { moveToPoint(0.02, 3.38, 1, 1000); });
+    setPose(0, 0, 0);
 
     liftAutoHeight(42);
-    chassis.moveToPoint(0.33, -6, 1000, {.forwards = false});
+    waitForMotion();
+    runAsync([] { moveToPoint(0.33, -6, -1, 1000); });
     pros::delay(1000);
 
     liftAutoHeight(25);
-    chassis.turnToPoint(0.84, 4.0, 800);
-    chassis.moveToPoint(0.84, 4.0, 1000, {
-        .forwards = true,
-        .maxSpeed = 127,
-        .minSpeed = 127,
-        .earlyExitRange = 1.0
-    });
+    waitForMotion();
+    turnToPoint(0.84, 4.0, 1, 800);
+    // was minSpeed 127 + earlyExitRange 1: full speed, don't stop at the end
+    moveToPoint(0.84, 4.0, 1, 1000, false, 12);
     pros::delay(200);
 
     /*

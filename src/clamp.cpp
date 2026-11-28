@@ -1,14 +1,15 @@
 #include "clamp.hpp"
-#include "config.hpp"
+#include "rw-config.h"
+#include "rw/hardware.h"
 
 static bool isClampManualMoving = false;
 
 // R2 = intake, L2 = outtake
 static void clampHold() {
-    // if (controller.get_digital(pros::E_CONTROLLER_DIGITAL_R2) == true) {
+    // if (controller_1.get_digital(pros::E_CONTROLLER_DIGITAL_R2) == true) {
     //     clamp.move(127);
     //     isClampManualMoving = true;
-    // } else if (controller.get_digital(pros::E_CONTROLLER_DIGITAL_L2) == true) {
+    // } else if (controller_1.get_digital(pros::E_CONTROLLER_DIGITAL_L2) == true) {
     //     clamp.move(-127);
     //     isClampManualMoving = true;
     // // only stop on release, so the X toggle below isn't overridden
@@ -47,8 +48,8 @@ static double driveSpeedMmPerSec() {
     constexpr double kWheelRpmMax = 360.0;          // drivetrain rpm (see config.cpp)
     constexpr double kWheelCircMm = 3.25 * 25.4 * 3.14159265; // 3.25" omnis
 
-    double left = leftmotors.get_actual_velocity();   // motor rpm
-    double right = rightmotors.get_actual_velocity();
+    double left = left_chassis.get_actual_velocity();   // motor rpm
+    double right = right_chassis.get_actual_velocity();
     if (left == PROS_ERR_F || right == PROS_ERR_F) return 0;
 
     double wheelRpm = (left + right) / 2.0 * (kWheelRpmMax / kMotorRpmMax);
@@ -87,7 +88,7 @@ static void clampAutoIntake() {
 
 // X steps through: forward -> stop -> reverse -> stop
 static void clampToggle() {
-    if (!controller.get_digital_new_press(pros::E_CONTROLLER_DIGITAL_X)) {
+    if (!controller_1.get_digital_new_press(pros::E_CONTROLLER_DIGITAL_X)) {
         return;
     }
 
@@ -124,7 +125,7 @@ void clampWhenClose(int timeoutMs, int grabMm) {
             // within range -> intake, done. (0 / PROS_ERR = bad reading, skip)
             if (dist > 0 && dist != PROS_ERR && dist <= trigger) {
                 clamp.move(127);
-                pros::lcd::print(6, "Clamp: %dmm trig %d @%dmm/s", dist, trigger, (int)speed);
+                hw::screenRow(6, "Clamp: %dmm trig %d @%dmm/s", dist, trigger, (int)speed);
                 return;
             }
 
@@ -132,7 +133,7 @@ void clampWhenClose(int timeoutMs, int grabMm) {
         }
 
         // time ran out without seeing it -> do nothing
-        pros::lcd::print(6, "Clamp: never saw it");
+        hw::screenRow(6, "Clamp: never saw it");
     });
 }
 
@@ -147,7 +148,7 @@ void clampAtDistance(int triggerMm, int timeoutMs) {
             // within range -> intake, done. (0 / PROS_ERR = bad reading, skip)
             if (dist > 0 && dist != PROS_ERR && dist <= triggerMm) {
                 clamp.move(127);
-                pros::lcd::print(6, "Clamp: %dmm (simple)", dist);
+                hw::screenRow(6, "Clamp: %dmm (simple)", dist);
                 return;
             }
 
@@ -155,7 +156,7 @@ void clampAtDistance(int triggerMm, int timeoutMs) {
         }
 
         // time ran out without seeing it -> do nothing
-        pros::lcd::print(6, "Clamp: never saw it");
+        hw::screenRow(6, "Clamp: never saw it");
     });
 }
 
@@ -164,7 +165,7 @@ void clampAfter(int delayMs) {
     pros::Task([delayMs] {
         pros::delay(delayMs);
         clamp.move(127);
-        pros::lcd::print(6, "Clamp: intake after %d ms", delayMs);
+        hw::screenRow(6, "Clamp: intake after %d ms", delayMs);
     });
 }
 

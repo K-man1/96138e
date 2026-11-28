@@ -1,5 +1,5 @@
 #include "lift.hpp"
-#include "config.hpp"
+#include "rw-config.h"
 
 static bool isLiftManualMoving = false;
 
@@ -23,20 +23,20 @@ void liftHold() {
 // true if any controller button other than Y is held
 static bool anyOtherButtonPressed() {
     using namespace pros;
-    return controller.get_digital(E_CONTROLLER_DIGITAL_R1) ||
-           controller.get_digital(E_CONTROLLER_DIGITAL_UP) ||
-           controller.get_digital(E_CONTROLLER_DIGITAL_DOWN) ||
-           controller.get_digital(E_CONTROLLER_DIGITAL_LEFT) ||
-           controller.get_digital(E_CONTROLLER_DIGITAL_RIGHT) ||
-           controller.get_digital(E_CONTROLLER_DIGITAL_X) ||
-           controller.get_digital(E_CONTROLLER_DIGITAL_A) ||
-           controller.get_digital(E_CONTROLLER_DIGITAL_B);
+    return controller_1.get_digital(E_CONTROLLER_DIGITAL_R1) ||
+           controller_1.get_digital(E_CONTROLLER_DIGITAL_UP) ||
+           controller_1.get_digital(E_CONTROLLER_DIGITAL_DOWN) ||
+           controller_1.get_digital(E_CONTROLLER_DIGITAL_LEFT) ||
+           controller_1.get_digital(E_CONTROLLER_DIGITAL_RIGHT) ||
+           controller_1.get_digital(E_CONTROLLER_DIGITAL_X) ||
+           controller_1.get_digital(E_CONTROLLER_DIGITAL_A) ||
+           controller_1.get_digital(E_CONTROLLER_DIGITAL_B);
 }
 
 void liftControl() {
     // R1 = raise lift, L2 = lower lift
-    bool r1 = controller.get_digital(pros::E_CONTROLLER_DIGITAL_R1);
-    bool l2 = controller.get_digital(pros::E_CONTROLLER_DIGITAL_L2);
+    bool r1 = controller_1.get_digital(pros::E_CONTROLLER_DIGITAL_R1);
+    bool l2 = controller_1.get_digital(pros::E_CONTROLLER_DIGITAL_L2);
 
     if (r1) {
         liftmotors.move(127);
@@ -53,7 +53,7 @@ void liftControl() {
     }
 
     // matchloader
-    else if (controller.get_digital_new_press(pros::E_CONTROLLER_DIGITAL_Y)) {
+    else if (controller_1.get_digital_new_press(pros::E_CONTROLLER_DIGITAL_Y)) {
         while (rotation_sensor.get_position() / 100.0 > 2) {
             // any other button cancels; the main loop then handles that button
             if (anyOtherButtonPressed()) break;
